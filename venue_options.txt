@@ -1,0 +1,11 @@
+# Conference venue options - cities with large conference centres
+LHR
+CDG
+FRA
+AMS
+BRU
+MUC
+VIE
+ZRH
+BCN
+MAD

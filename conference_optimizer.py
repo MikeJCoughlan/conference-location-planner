@@ -3,9 +3,10 @@
 Conference Venue Optimizer
 
 Calculates the optimal city for a conference based on minimizing total CO2 emissions
-from attendee flights, using distance-based emission rates.
+from attendee flights, using distance-based emission rates and real flight routes.
 
-Uses airport hub data from reduced_flights.mat (374 hub airports worldwide).
+Uses Dijkstra's algorithm on the flight network to find shortest paths along
+actual flight connections (374 hub airports, 16,434 routes).
 
 Emission rates (kg CO2e per person per km):
 - Short haul (<1500 km): 0.20
@@ -20,17 +21,23 @@ import os
 import sys
 from dataclasses import dataclass
 
+import numpy as np
 import scipy.io
+import scipy.sparse.csgraph as csgraph
 
 
-# Global airport data loaded from mat file
+# Global data loaded from mat file
 AIRPORTS = {}  # code -> (name, lat, lon)
 HUB_CODES = []  # List of hub airport codes
+HUB_INDEX = {}  # code -> index in adjacency matrix
+HUB_COORDS = None  # numpy array of hub coordinates
+A_HUB = None  # Adjacency matrix (sparse)
+EMISSION_MATRIX = None  # Precomputed emission distances between hubs
 
 
 def load_airport_data():
-    """Load airport data from reduced_flights.mat"""
-    global AIRPORTS, HUB_CODES
+    """Load airport data and flight network from reduced_flights.mat"""
+    global AIRPORTS, HUB_CODES, HUB_INDEX, HUB_COORDS, A_HUB, EMISSION_MATRIX
     
     mat_path = os.path.join(os.path.dirname(__file__), 'reduced_flights.mat')
     
@@ -50,7 +57,7 @@ def load_airport_data():
             code = str(code_arr[0]) if code_arr.size > 0 else None
             name_arr = data['name'][i][0]
             name = str(name_arr[0]) if name_arr.size > 0 else None
-            coord = data['coordinates'][i][0]  # shape (2, 1)
+            coord = data['coordinates'][i][0]
             
             if code and coord.size >= 2:
                 lat = float(coord[0].item() if hasattr(coord[0], 'item') else coord[0])
@@ -59,7 +66,8 @@ def load_airport_data():
         except (IndexError, TypeError):
             continue
     
-    # Load hub codes and coordinates (these are the major airports)
+    # Load hub codes and coordinates
+    HUB_COORDS = data['Hub_coords']
     for i in range(len(data['code_hub'])):
         try:
             code_arr = data['code_hub'][i][0]
@@ -67,8 +75,8 @@ def load_airport_data():
             if code:
                 code = code.upper()
                 HUB_CODES.append(code)
-                # Update coordinates from Hub_coords which are more reliable
-                coord = data['Hub_coords'][i]
+                HUB_INDEX[code] = i
+                coord = HUB_COORDS[i]
                 if code in AIRPORTS:
                     name = AIRPORTS[code][0]
                 else:
@@ -79,7 +87,25 @@ def load_airport_data():
         except (IndexError, TypeError):
             continue
     
-    print(f"Loaded {len(AIRPORTS)} airports ({len(HUB_CODES)} hubs)")
+    # Load adjacency matrix
+    A_HUB = data['A_hub']
+    if hasattr(A_HUB, 'toarray'):
+        A_HUB = A_HUB.toarray()
+    
+    # Build emission-weighted distance matrix for connected routes
+    n = len(HUB_CODES)
+    EMISSION_MATRIX = np.zeros((n, n))
+    
+    for i in range(n):
+        for j in range(n):
+            if A_HUB[i, j] > 0:  # Route exists
+                lat1, lon1 = HUB_COORDS[i]
+                lat2, lon2 = HUB_COORDS[j]
+                dist = haversine_distance(lat1, lon1, lat2, lon2)
+                EMISSION_MATRIX[i, j] = calculate_emissions(dist)
+    
+    route_count = np.count_nonzero(A_HUB) // 2  # Undirected, so divide by 2
+    print(f"Loaded {len(AIRPORTS)} airports ({len(HUB_CODES)} hubs, {route_count} routes)")
 
 
 @dataclass
@@ -89,11 +115,12 @@ class AttendeeGroup:
     attendees: int
     lat: float
     lon: float
+    hub_index: int | None  # Index in hub network, or None if not a hub
 
 
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Calculate great-circle distance in km using Haversine formula."""
-    R = 6371  # Earth's radius in km
+    R = 6371
     
     lat1_rad = math.radians(lat1)
     lat2_rad = math.radians(lat2)
@@ -110,23 +137,35 @@ def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
 def calculate_emissions(distance_km: float) -> float:
     """Calculate CO2e emissions based on distance bands."""
     if distance_km < 1500:
-        return distance_km * 0.20  # Short haul
+        return distance_km * 0.20
     elif distance_km <= 8000:
-        return distance_km * 0.25  # Long haul
+        return distance_km * 0.25
     else:
-        return distance_km * 0.30  # Super long haul
+        return distance_km * 0.30
+
+
+def find_nearest_hub(lat: float, lon: float) -> tuple[int, float]:
+    """Find the nearest hub airport to given coordinates."""
+    min_dist = float('inf')
+    nearest_idx = 0
+    
+    for i, (hub_lat, hub_lon) in enumerate(HUB_COORDS):
+        dist = haversine_distance(lat, lon, hub_lat, hub_lon)
+        if dist < min_dist:
+            min_dist = dist
+            nearest_idx = i
+    
+    return nearest_idx, min_dist
 
 
 def find_airport(code_or_name: str) -> tuple[str, str, float, float] | None:
     """Look up airport by code or partial name match."""
     code_or_name = code_or_name.strip().upper()
     
-    # Try exact code match first
     if code_or_name in AIRPORTS:
         name, lat, lon = AIRPORTS[code_or_name]
         return (code_or_name, name, lat, lon)
     
-    # Try partial name match
     code_or_name_lower = code_or_name.lower()
     for code, (name, lat, lon) in AIRPORTS.items():
         if name and code_or_name_lower in name.lower():
@@ -135,14 +174,62 @@ def find_airport(code_or_name: str) -> tuple[str, str, float, float] | None:
     return None
 
 
-def load_attendees(csv_path: str) -> list[AttendeeGroup]:
-    """Load attendee data from CSV file."""
+def load_venue_candidates(file_path: str) -> list[str]:
+    """Load candidate venue airport codes from a file.
+    
+    Supports:
+    - One airport code per line (e.g., LHR\\nJFK\\nCDG)
+    - CSV with 'airport' or 'code' column
+    """
+    candidates = []
+    
+    with open(file_path, 'r', encoding='utf-8') as f:
+        first_line = f.readline().strip()
+        f.seek(0)
+        
+        # Check if it's a CSV with headers
+        if ',' in first_line and any(h in first_line.lower() for h in ['airport', 'code', 'venue', 'city']):
+            reader = csv.DictReader(f)
+            fieldnames_lower = {fn.lower().strip(): fn for fn in reader.fieldnames}
+            
+            col = None
+            for key in ['airport', 'code', 'venue', 'city', 'iata']:
+                if key in fieldnames_lower:
+                    col = fieldnames_lower[key]
+                    break
+            
+            if col:
+                for row in reader:
+                    code = row[col].strip().upper()
+                    if code:
+                        candidates.append(code)
+        else:
+            # Simple format: one code per line
+            for line in f:
+                code = line.strip().upper()
+                if code and not code.startswith('#'):
+                    # Handle comma-separated on same line too
+                    for c in code.split(','):
+                        c = c.strip()
+                        if c:
+                            candidates.append(c)
+    
+    return candidates
+
+
+def load_attendees(csv_path: str, map_to_hub: bool = False) -> list[AttendeeGroup]:
+    """Load attendee data from CSV file.
+    
+    Args:
+        csv_path: Path to CSV file
+        map_to_hub: If True, map non-hub airports to nearest hub. 
+                    If False, non-hub airports will be rejected.
+    """
     attendees = []
     
     with open(csv_path, 'r', encoding='utf-8') as f:
         reader = csv.DictReader(f)
         
-        # Find relevant columns
         fieldnames_lower = {fn.lower().strip(): fn for fn in reader.fieldnames}
         
         airport_col = None
@@ -157,7 +244,6 @@ def load_attendees(csv_path: str) -> list[AttendeeGroup]:
         if not airport_col or not attendees_col:
             print(f"Error: CSV must have airport/city and attendee count columns.")
             print(f"Found columns: {reader.fieldnames}")
-            print("Expected: airport/code/city column + attendees/count column")
             sys.exit(1)
         
         for row in reader:
@@ -170,30 +256,64 @@ def load_attendees(csv_path: str) -> list[AttendeeGroup]:
                 continue
             
             code, name, lat, lon = result
+            
+            # Check if airport is a hub
+            if code.upper() in HUB_INDEX:
+                hub_idx = HUB_INDEX[code.upper()]
+            elif map_to_hub:
+                hub_idx, dist = find_nearest_hub(lat, lon)
+                nearest_hub = HUB_CODES[hub_idx]
+                print(f"  Note: {code} is not a hub, mapping to {nearest_hub} ({dist:.0f} km away)")
+            else:
+                print(f"Error: '{code}' is not a hub airport. Use --map-to-hub to map to nearest hub.")
+                print(f"  Hint: Search for nearby hubs with: --search {airport_input}")
+                sys.exit(1)
+            
             attendees.append(AttendeeGroup(
                 code=code,
                 name=name,
                 attendees=count,
                 lat=lat,
-                lon=lon
+                lon=lon,
+                hub_index=hub_idx
             ))
     
     return attendees
 
 
-def calculate_venue_emissions(
-    venue_lat: float, 
-    venue_lon: float, 
-    attendees: list[AttendeeGroup]
+def compute_shortest_paths():
+    """Compute all-pairs shortest paths using Dijkstra on the flight network."""
+    dist_matrix = csgraph.dijkstra(
+        EMISSION_MATRIX, 
+        directed=False,
+        return_predecessors=False
+    )
+    return dist_matrix
+
+
+def calculate_venue_emissions_dijkstra(
+    venue_hub_idx: int,
+    attendees: list[AttendeeGroup],
+    shortest_paths: np.ndarray
 ) -> float:
-    """Calculate total emissions for all attendees traveling to a venue."""
+    """Calculate total emissions using shortest paths on flight network."""
     total = 0.0
     
     for group in attendees:
-        distance = haversine_distance(group.lat, group.lon, venue_lat, venue_lon)
-        # Round trip emissions
-        emissions_per_person = calculate_emissions(distance) * 2
-        total += emissions_per_person * group.attendees
+        origin_idx = group.hub_index
+        
+        if origin_idx == venue_hub_idx:
+            emissions = 0.0
+        else:
+            emissions = shortest_paths[origin_idx, venue_hub_idx]
+            if np.isinf(emissions):
+                # No path exists - fall back to direct distance
+                venue_lat, venue_lon = HUB_COORDS[venue_hub_idx]
+                dist = haversine_distance(group.lat, group.lon, venue_lat, venue_lon)
+                emissions = calculate_emissions(dist)
+        
+        # Round trip
+        total += emissions * 2 * group.attendees
     
     return total
 
@@ -201,26 +321,36 @@ def calculate_venue_emissions(
 def find_optimal_venue(
     attendees: list[AttendeeGroup], 
     candidate_codes: list[str] | None = None,
-    hubs_only: bool = True
+    use_dijkstra: bool = True
 ) -> tuple[str, str, float, list[tuple[str, str, float]]]:
-    """
-    Find the optimal conference venue.
+    """Find the optimal conference venue using Dijkstra on flight network."""
     
-    Returns: (best_code, best_name, best_emissions, all_results)
-    """
     if candidate_codes is None:
-        # Use hub airports as candidates (major airports with many connections)
-        candidate_codes = HUB_CODES if hubs_only else list(AIRPORTS.keys())
+        candidate_codes = HUB_CODES
+    
+    # Compute shortest paths
+    if use_dijkstra:
+        shortest_paths = compute_shortest_paths()
     
     results = []
     
     for code in candidate_codes:
         code = code.upper()
-        if code not in AIRPORTS:
+        if code not in HUB_INDEX:
             continue
         
-        name, lat, lon = AIRPORTS[code]
-        emissions = calculate_venue_emissions(lat, lon, attendees)
+        venue_idx = HUB_INDEX[code]
+        name = AIRPORTS.get(code, (code, 0, 0))[0]
+        
+        if use_dijkstra:
+            emissions = calculate_venue_emissions_dijkstra(venue_idx, attendees, shortest_paths)
+        else:
+            lat, lon = HUB_COORDS[venue_idx]
+            emissions = sum(
+                calculate_emissions(haversine_distance(g.lat, g.lon, lat, lon)) * 2 * g.attendees
+                for g in attendees
+            )
+        
         results.append((code, name, emissions))
     
     results.sort(key=lambda x: x[2])
@@ -268,6 +398,12 @@ Emission rates (kg CO2e per person per km):
     )
     
     parser.add_argument(
+        '-v', '--venues-file',
+        type=str,
+        help='File with candidate venue codes (one per line, or CSV with "airport" column)'
+    )
+    
+    parser.add_argument(
         '-n', '--top',
         type=int,
         default=10,
@@ -275,9 +411,15 @@ Emission rates (kg CO2e per person per km):
     )
     
     parser.add_argument(
-        '--all-airports',
+        '--direct',
         action='store_true',
-        help='Consider all airports, not just hubs'
+        help='Use direct distances instead of flight network routing'
+    )
+    
+    parser.add_argument(
+        '--map-to-hub',
+        action='store_true',
+        help='Map non-hub origin airports to nearest hub (default: reject non-hubs)'
     )
     
     parser.add_argument(
@@ -326,26 +468,57 @@ Emission rates (kg CO2e per person per km):
     
     # Load attendees
     print(f"\nLoading attendees from: {args.csv_file}\n")
-    attendees = load_attendees(args.csv_file)
+    attendees = load_attendees(args.csv_file, map_to_hub=args.map_to_hub)
     
     if not attendees:
         print("Error: No valid attendee data found")
         sys.exit(1)
     
     # Display input summary
-    print("Attendee origins:")
+    print("\nAttendee origins:")
     total_attendees = 0
     for group in attendees:
         short_name = group.name[:35] + "..." if group.name and len(group.name) > 35 else group.name
-        print(f"  {group.code:5} {short_name or 'N/A':40} {group.attendees:4} people")
+        hub_code = HUB_CODES[group.hub_index]
+        hub_note = "" if group.code.upper() == hub_code else f" (via {hub_code})"
+        print(f"  {group.code:5} {short_name or 'N/A':40} {group.attendees:4} people{hub_note}")
         total_attendees += group.attendees
     print(f"  {'':5} {'TOTAL':40} {total_attendees:4} people\n")
     
+    # Load candidate venues
+    candidates = []
+    if args.candidates:
+        candidates.extend([c.upper() for c in args.candidates])
+    if args.venues_file:
+        file_candidates = load_venue_candidates(args.venues_file)
+        candidates.extend(file_candidates)
+        print(f"Loaded {len(file_candidates)} candidate venues from: {args.venues_file}")
+    
+    # Validate candidates are hubs
+    if candidates:
+        valid_candidates = []
+        for code in candidates:
+            if code in HUB_INDEX:
+                valid_candidates.append(code)
+            else:
+                print(f"Warning: '{code}' is not a hub airport - skipping as venue candidate")
+        candidates = valid_candidates
+        
+        if not candidates:
+            print("Error: No valid venue candidates remaining")
+            sys.exit(1)
+        
+        print(f"Venue candidates: {', '.join(candidates)}\n")
+    else:
+        candidates = None  # Use all hubs
+    
     # Find optimal venue
-    candidates = args.candidates
-    hubs_only = not args.all_airports
+    use_dijkstra = not args.direct
+    routing_method = "flight network (Dijkstra)" if use_dijkstra else "direct distances"
+    print(f"Routing: {routing_method}\n")
+    
     best_code, best_name, best_emissions, all_results = find_optimal_venue(
-        attendees, candidates, hubs_only
+        attendees, candidates, use_dijkstra
     )
     
     if not best_code:
@@ -353,8 +526,7 @@ Emission rates (kg CO2e per person per km):
         sys.exit(1)
     
     # Display results
-    scope = "all airports" if args.all_airports else "hub airports"
-    print(f"Top {min(args.top, len(all_results))} venue options from {scope}:\n")
+    print(f"Top {min(args.top, len(all_results))} venue options:\n")
     print(f"  {'Rank':<5} {'Code':<6} {'Airport':<40} {'kg CO2e':>12} {'Per Person':>10}")
     print(f"  {'-'*5} {'-'*6} {'-'*40} {'-'*12} {'-'*10}")
     
